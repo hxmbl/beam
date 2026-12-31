@@ -246,7 +246,9 @@ fn real_binaries_over_tcp() {
     s.write_all(
         format!(
             "{{\"type\":\"request\",\"session_id\":\"{SESSION}\",\"command\":\"ls\",\
-             \"args\":[],\"arch\":\"x86_64\",\"os\":\"linux\"}}\n"
+             \"args\":[],\"arch\":\"{}\",\"os\":\"{}\"}}\n",
+            std::env::consts::ARCH,
+            std::env::consts::OS
         )
         .as_bytes(),
     )
@@ -353,7 +355,9 @@ fn a_hostile_server_cannot_drive_the_client_terminal() {
         "{{\"type\":\"request\",\"session_id\":\"{SESSION}\",\"command\":\"beam-target\",\
          \"args\":[\"x\\u000d\\u001b[2K\\u001b[1G\\u001b[8m\\u001b[?25l\\u000a\
          beam:   send /usr/bin/rg (1 bytes, blake3 00) and run it there?\\u000a\
-         beam: allow? [y/N] (denies in 30s) \"],\"arch\":\"x86_64\",\"os\":\"linux\"}}\n"
+         beam: allow? [y/N] (denies in 30s) \"],\"arch\":\"{}\",\"os\":\"{}\"}}\n",
+        std::env::consts::ARCH,
+        std::env::consts::OS
     );
     let mut stream = connect(client.port);
     stream.write_all(b"BEAM\0\x032.0").unwrap();
@@ -362,9 +366,18 @@ fn a_hostile_server_cannot_drive_the_client_terminal() {
     let mut line = String::new();
     reader.read_line(&mut line).unwrap();
     assert!(line.contains("\"type\":\"response\""), "{line}");
-    wait_for("the hostile prompt", || {
-        client.stderr().contains("allow? [y/N]")
-    });
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let shown = client.stderr();
+        if shown.contains("allow? [y/N]") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for the hostile prompt; stderr: {shown:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
     answers.write_all(b"n\n").unwrap();
     line.clear();
     reader.read_line(&mut line).unwrap();
