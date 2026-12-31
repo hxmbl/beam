@@ -19,13 +19,18 @@ pub fn bin_dir() -> PathBuf {
         .status()
         .expect("run cargo build");
     assert!(status.success(), "building beam binaries failed");
-    // target/<profile>/deps/<test>-<hash> -> target/<profile>
+    // The test binary lives somewhere under target/<profile>/ (older cargo:
+    // deps/<test>-<hash>, newer cargo: build/<pkg>/<hash>/out/), and the
+    // profile dir holding the built binaries is an ancestor of it.
     let exe = std::env::current_exe().unwrap();
-    let dir = exe.parent().unwrap().parent().unwrap().to_path_buf();
+    let dir = exe
+        .ancestors()
+        .find(|dir| dir.join("beam-client").is_file())
+        .expect("no beam-client in any ancestor of the test binary")
+        .to_path_buf();
     assert!(
-        dir.join("beam-client").exists(),
-        "no beam-client in {dir:?}"
+        dir.join("beam-server-handler").exists(),
+        "no beam-server-handler in {dir:?}"
     );
-    assert!(dir.join("beam-server-handler").exists());
     dir
 }

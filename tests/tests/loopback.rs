@@ -349,11 +349,13 @@ fn a_hostile_server_cannot_drive_the_client_terminal() {
     // 1. The command and its arguments carry a cursor overwrite, a conceal
     //    sequence, a hidden cursor and a fake prompt. None of it may reach the
     //    terminal as control bytes.
+    let arch = std::env::consts::ARCH;
+    let os = std::env::consts::OS;
     let request = format!(
         "{{\"type\":\"request\",\"session_id\":\"{SESSION}\",\"command\":\"beam-target\",\
          \"args\":[\"x\\u000d\\u001b[2K\\u001b[1G\\u001b[8m\\u001b[?25l\\u000a\
          beam:   send /usr/bin/rg (1 bytes, blake3 00) and run it there?\\u000a\
-         beam: allow? [y/N] (denies in 30s) \"],\"arch\":\"x86_64\",\"os\":\"linux\"}}\n"
+         beam: allow? [y/N] (denies in 30s) \"],\"arch\":\"{arch}\",\"os\":\"{os}\"}}\n"
     );
     let mut stream = connect(client.port);
     stream.write_all(b"BEAM\0\x032.0").unwrap();
