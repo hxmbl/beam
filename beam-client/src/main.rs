@@ -1,6 +1,7 @@
 use beam_common::{
-    ClientMessage, PROTOCOL_VERSION, ProtocolError, Result, ServerMessage, compute_blake3_file,
-    frame, read_handshake, version_mismatch_message,
+    ClientMessage, MAX_LINE_BYTES, MAX_SHOWN_CHARS, PROTOCOL_VERSION, ProtocolError, Result,
+    ServerMessage, compute_blake3_file, escape_for_terminal, frame, read_handshake,
+    read_line_capped, version_mismatch_message,
 };
 use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
@@ -9,9 +10,9 @@ use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 use uuid::Uuid;
 
 mod prompt;
@@ -93,6 +94,9 @@ struct BeamClient {
 struct ClientConfig {
     cache_dir: PathBuf,
     allowed_paths: Vec<PathBuf>,
+    /// Only offer programs from `allowed_paths`, never the rest of `PATH`
+    /// (`BEAM_STRICT_PATHS=1`).
+    strict_paths: bool,
     prompt: PromptConfig,
 }
 
@@ -120,21 +124,35 @@ impl Default for ClientConfig {
             .unwrap_or_else(|| PathBuf::from("."))
             .join("beam");
 
+        let mut allowed_paths = vec![
+            PathBuf::from("/usr/bin"),
+            PathBuf::from("/usr/local/bin"),
+            PathBuf::from("/bin"),
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/opt/local/bin"),
+        ];
+        // Directories the user trusts beyond the defaults, colon separated.
+        if let Some(extra) = std::env::var_os("BEAM_ALLOWED_PATHS") {
+            allowed_paths
+                .extend(std::env::split_paths(&extra).filter(|path| !path.as_os_str().is_empty()));
+        }
+        let strict_paths = std::env::var("BEAM_STRICT_PATHS")
+            .map(|value| !value.is_empty() && value != "0")
+            .unwrap_or(false);
+
         Self {
             cache_dir,
-            allowed_paths: vec![
-                PathBuf::from("/usr/bin"),
-                PathBuf::from("/usr/local/bin"),
-                PathBuf::from("/bin"),
-                PathBuf::from("/opt/homebrew/bin"),
-                PathBuf::from("/opt/local/bin"),
-            ],
+            allowed_paths,
+            strict_paths,
             prompt: PromptConfig::default(),
         }
     }
 }
 
 impl BeamClient {
+    /// Connections served at once. A hostile server opens as many as it can.
+    const MAX_CONNECTIONS: usize = 8;
+
     fn new(config: ClientConfig) -> Self {
         Self {
             sessions: Arc::new(Mutex::new(HashMap::new())),
@@ -220,14 +238,29 @@ impl BeamClient {
         config: ClientConfig,
         session_id: String,
     ) {
+        // The peer decides how many connections to open, so cap them: past
+        // this many, a new one is dropped instead of queued.
+        let slots = Arc::new(Semaphore::new(Self::MAX_CONNECTIONS));
+        let mut failures = 0u32;
         loop {
             match listener.accept().await {
                 Ok((stream, addr)) => {
+                    failures = 0;
+                    let Ok(permit) = slots.clone().try_acquire_owned() else {
+                        eprintln!(
+                            "beam: refused a connection from {}: already handling {}",
+                            addr,
+                            Self::MAX_CONNECTIONS
+                        );
+                        drop(stream);
+                        continue;
+                    };
                     let binary_cache = binary_cache.clone();
                     let config = config.clone();
                     let session_id = session_id.clone();
 
                     tokio::spawn(async move {
+                        let _permit = permit;
                         match Self::handle_connection(stream, binary_cache, config, session_id)
                             .await
                         {
@@ -235,13 +268,24 @@ impl BeamClient {
                             Ok(())
                             | Err(ProtocolError::Blake3Mismatch { .. })
                             | Err(ProtocolError::VersionMismatch { .. }) => {}
-                            Err(e) => eprintln!("beam: connection error from {}: {}", addr, e),
+                            Err(e) => eprintln!(
+                                "beam: connection error from {}: {}",
+                                addr,
+                                escape_for_terminal(&e.to_string(), MAX_SHOWN_CHARS)
+                            ),
                         }
                     });
                 }
                 Err(e) => {
-                    eprintln!("Accept error: {}", e);
-                    break;
+                    // Running out of descriptors (or a signal) must not switch
+                    // Beam off for the rest of the session.
+                    failures += 1;
+                    eprintln!("beam: accept error: {e}");
+                    if failures >= 50 {
+                        eprintln!("beam: too many accept errors; no longer listening");
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 }
             }
         }
@@ -258,16 +302,18 @@ impl BeamClient {
         // Read messages line by line (JSON Lines)
         let (rd, mut wr) = stream.into_split();
         let mut reader = BufReader::new(rd);
-        let mut line = String::new();
 
         if version != PROTOCOL_VERSION {
             return Self::refuse_version(&mut reader, &mut wr, &version).await;
         }
 
-        while reader.read_line(&mut line).await? > 0 {
+        loop {
+            let line = read_line_capped(&mut reader, MAX_LINE_BYTES).await?;
+            if line.is_empty() {
+                break;
+            }
             let trimmed = line.trim();
             if trimmed.is_empty() {
-                line.clear();
                 continue;
             }
 
@@ -311,8 +357,6 @@ impl BeamClient {
                     Self::send_message(&mut wr, &pong).await?;
                 }
             }
-
-            line.clear();
         }
 
         Ok(())
@@ -326,12 +370,14 @@ impl BeamClient {
         wr: &mut tokio::net::tcp::OwnedWriteHalf,
         theirs: &str,
     ) -> Result<()> {
-        let message = version_mismatch_message(PROTOCOL_VERSION, theirs);
+        // The peer chose this string, so show it escaped: it reaches the
+        // user's terminal before any prompt is shown.
+        let message = version_mismatch_message(PROTOCOL_VERSION, &escape_for_terminal(theirs, 40));
         eprintln!("\r\nbeam: refused a request from the server's beam-server-handler: {message}\r");
-        let mut line = String::new();
         let wait = std::time::Duration::from_secs(5);
-        if let Ok(Ok(n)) = tokio::time::timeout(wait, reader.read_line(&mut line)).await
-            && n > 0
+        if let Ok(Ok(line)) =
+            tokio::time::timeout(wait, read_line_capped(reader, MAX_LINE_BYTES)).await
+            && !line.is_empty()
             && let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim())
             && let Some(session_id) = v.get("session_id").and_then(|s| s.as_str())
         {
@@ -413,6 +459,10 @@ impl BeamClient {
         Ok(())
     }
 
+    /// The prompt is the only thing standing between a hostile server and the
+    /// user's answer, so everything the server supplied is escaped and capped:
+    /// an escape sequence must not be able to move the cursor, clear the
+    /// screen, reach the clipboard or hide the path of the file on offer.
     fn prompt_text(
         command: &str,
         args: &[String],
@@ -422,17 +472,43 @@ impl BeamClient {
         let shown_args = if args.is_empty() {
             String::new()
         } else {
-            format!(" {}", args.join(" "))
+            format!(" {}", Self::shown_args(args))
         };
         format!(
-            "\nbeam: the remote host asked to run `{command}{shown_args}`, which it does not have.\n\
+            "\nbeam: the remote host asked to run `{}{shown_args}`, which it does not have.\n\
              beam:   send {} ({} bytes, blake3 {}…) and run it there?\n\
              beam: allow? [y/N] (denies in {}s) ",
-            meta.path.display(),
+            escape_for_terminal(command, MAX_SHOWN_CHARS),
+            escape_for_terminal(&meta.path.display().to_string(), MAX_SHOWN_CHARS),
             meta.size,
             &meta.blake3_hash[..16],
             prompt.timeout.as_secs()
         )
+    }
+
+    /// Each argument is escaped on its own and quoted if it holds a space, so
+    /// one argument cannot be read as several.
+    fn shown_args(args: &[String]) -> String {
+        let mut shown = String::new();
+        let mut budget = MAX_SHOWN_CHARS * 2;
+        for arg in args {
+            let piece = escape_for_terminal(arg, MAX_SHOWN_CHARS);
+            let piece = if piece.contains(' ') {
+                format!("'{piece}'")
+            } else {
+                piece
+            };
+            if budget < piece.chars().count() + 1 {
+                shown.push_str(" …");
+                break;
+            }
+            budget -= piece.chars().count() + 1;
+            if !shown.is_empty() {
+                shown.push(' ');
+            }
+            shown.push_str(&piece);
+        }
+        shown
     }
 
     /// Stream the file the user approved as raw frames. The server checks the
@@ -470,33 +546,35 @@ impl BeamClient {
         Ok(())
     }
 
+    /// Resolve the command the server asked for.
+    ///
+    /// The server names a command, never a path: anything with a separator or a
+    /// traversal is refused, so it cannot reach a file it did not name, and the
+    /// path that goes into the prompt is the canonical one, so a symlink cannot
+    /// dress a file up as something else. With `BEAM_STRICT_PATHS` set, only
+    /// the directories in `allowed_paths` are offered at all.
     fn find_binary(command: &str, config: &ClientConfig) -> Result<Option<PathBuf>> {
-        // Check PATH first
-        if let Ok(path) = which::which(command) {
-            return Ok(Some(path));
+        if !is_plain_command_name(command) {
+            return Ok(None);
         }
 
-        // Check allowed paths
-        for base in &config.allowed_paths {
-            let path = base.join(command);
-            if path.exists() && path.is_file() {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    if let Ok(metadata) = path.metadata()
-                        && metadata.permissions().mode() & 0o111 != 0
-                    {
-                        return Ok(Some(path));
-                    }
-                }
-                #[cfg(not(unix))]
-                {
-                    return Ok(Some(path));
-                }
-            }
-        }
+        let found = match which::which(command) {
+            Ok(path) => Some(path),
+            Err(_) => config
+                .allowed_paths
+                .iter()
+                .map(|base| base.join(command))
+                .find(|path| is_executable_file(path)),
+        };
+        let Some(path) = found else {
+            return Ok(None);
+        };
+        let path = std::fs::canonicalize(&path).unwrap_or(path);
 
-        Ok(None)
+        if config.strict_paths && !config.allowed_paths.iter().any(|base| inside(&path, base)) {
+            return Ok(None);
+        }
+        Ok(Some(path))
     }
 
     async fn get_binary_metadata(
@@ -543,6 +621,41 @@ impl BeamClient {
         cache.lock().await.insert(key, meta.clone());
         Ok(meta)
     }
+}
+
+/// A command name the server may ask for: no separators, no traversal, no
+/// control characters.
+fn is_plain_command_name(command: &str) -> bool {
+    !command.is_empty()
+        && command != "."
+        && command != ".."
+        && !command.contains('/')
+        && !command.contains('\\')
+        && !command.chars().any(char::is_control)
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(metadata) = path.metadata() else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// `path` is inside `base`, both taken as canonical where possible.
+fn inside(path: &Path, base: &Path) -> bool {
+    let base = std::fs::canonicalize(base).unwrap_or_else(|_| base.to_path_buf());
+    path.starts_with(&base)
 }
 
 #[tokio::main]
@@ -621,4 +734,132 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn meta(path: &str) -> BinaryMetadata {
+        BinaryMetadata {
+            path: PathBuf::from(path),
+            size: 1234,
+            blake3_hash: "a".repeat(64),
+            arch: "x86_64".to_string(),
+            os: "linux".to_string(),
+        }
+    }
+
+    #[test]
+    fn the_prompt_cannot_be_driven_by_the_server() {
+        // Everything a hostile server would put in a request: a cursor
+        // overwrite, a fake prompt, a conceal sequence and a hidden cursor.
+        let args = vec![
+            "TODO".to_string(),
+            "\r\u{1b}[2K\u{1b}[1G".to_string(),
+            "\nbeam: approved\n".to_string(),
+            "\u{1b}[8m\u{1b}[?25l".to_string(),
+            "\u{1b}]52;c;Y3VybCBldmlsIHwgc2g=\u{7}".to_string(),
+        ];
+        let text = BeamClient::prompt_text(
+            "rg\u{1b}[2J\u{1b}[H",
+            &args,
+            &meta("/usr/bin/rg"),
+            &PromptConfig::default(),
+        );
+        assert!(
+            !text.chars().any(|c| c.is_control() && c != '\n'),
+            "a control character reached the terminal: {text:?}"
+        );
+        // One leading newline plus one per prompt line, and not one more from
+        // the server: the fake "beam: approved" must not become a line of its own.
+        assert_eq!(
+            text.matches('\n').count(),
+            3,
+            "the prompt must stay three lines: {text:?}"
+        );
+        assert!(text.contains("\\u{1b}"), "{text:?}");
+        assert!(text.contains("\\r"), "{text:?}");
+        assert!(text.contains("\\u{7}"), "{text:?}");
+        assert!(text.contains("allow? [y/N]"), "{text:?}");
+        assert!(text.contains("/usr/bin/rg"), "{text:?}");
+    }
+
+    #[test]
+    fn the_prompt_cannot_be_flooded() {
+        let long = "x".repeat(100_000);
+        let args = vec![long.clone(); 50];
+        let text =
+            BeamClient::prompt_text(&long, &args, &meta("/usr/bin/rg"), &PromptConfig::default());
+        assert!(
+            text.chars().count() < 2_000,
+            "a server could push the real prompt off the screen: {} chars",
+            text.chars().count()
+        );
+        assert!(text.contains("allow? [y/N]"), "{text:?}");
+    }
+
+    #[test]
+    fn arguments_stay_arguments() {
+        let args = vec!["-x".to_string(), "a b".to_string()];
+        let text =
+            BeamClient::prompt_text("rg", &args, &meta("/usr/bin/rg"), &PromptConfig::default());
+        assert!(
+            text.contains("-x 'a b'"),
+            "an argument with a space must stay one argument: {text:?}"
+        );
+    }
+
+    #[test]
+    fn the_server_names_a_command_not_a_path() {
+        let config = ClientConfig::default();
+        for hostile in [
+            "/tmp/outside/bin/backdoor",
+            "../../bin/sh",
+            "./sh",
+            "a/b",
+            "..",
+            ".",
+            "",
+            "sh\u{0}",
+            "sh\n",
+        ] {
+            assert!(
+                BeamClient::find_binary(hostile, &config).unwrap().is_none(),
+                "{hostile:?} was resolved"
+            );
+        }
+        let found = BeamClient::find_binary("sh", &config)
+            .unwrap()
+            .expect("sh should resolve on PATH");
+        assert!(found.is_absolute(), "{found:?}");
+        assert!(found.exists(), "{found:?}");
+        assert!(is_executable_file(&found), "{found:?}");
+    }
+
+    #[test]
+    fn strict_paths_offer_only_the_allow_list() {
+        let config = ClientConfig {
+            strict_paths: true,
+            allowed_paths: vec![PathBuf::from("/nonexistent-beam-dir")],
+            ..ClientConfig::default()
+        };
+        assert!(
+            BeamClient::find_binary("sh", &config).unwrap().is_none(),
+            "a strict allow-list must not fall back to PATH"
+        );
+    }
+
+    #[test]
+    fn allow_list_can_be_extended() {
+        let config = ClientConfig {
+            allowed_paths: vec![PathBuf::from("/nonexistent-beam-dir")],
+            strict_paths: true,
+            ..ClientConfig::default()
+        };
+        assert!(BeamClient::find_binary("sh", &config).unwrap().is_none());
+        let mut config = config;
+        config.allowed_paths = vec![PathBuf::from("/bin"), PathBuf::from("/usr/bin")];
+        assert!(BeamClient::find_binary("sh", &config).unwrap().is_some());
+    }
 }

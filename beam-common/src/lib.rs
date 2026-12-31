@@ -1,6 +1,13 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+/// Longest JSON line either end accepts on the control channel. The binary
+/// framing is capped at 64 KiB as well, so the two limits match.
+pub const MAX_LINE_BYTES: usize = 64 * 1024;
+
+/// Longest run of server-supplied text the client shows on a terminal.
+pub const MAX_SHOWN_CHARS: usize = 240;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum ClientMessage {
@@ -87,6 +94,8 @@ pub enum ProtocolError {
          install the same Beam version on both ends"
     )]
     VersionMismatch { ours: String, theirs: String },
+    #[error("message line over the {max}-byte limit")]
+    LineTooLong { max: usize },
 }
 
 pub type Result<T> = std::result::Result<T, ProtocolError>;
@@ -133,6 +142,78 @@ pub async fn read_handshake<R: tokio::io::AsyncRead + Unpin>(r: &mut R) -> Resul
     let mut version = vec![0u8; len[0] as usize];
     r.read_exact(&mut version).await?;
     String::from_utf8(version).map_err(|_| ProtocolError::InvalidFormat)
+}
+
+/// Render untrusted text so a terminal cannot be driven by it.
+///
+/// Control characters, escape sequences and formatting characters become
+/// visible escapes (`\\r`, `\\u{1b}`) and the result is cut to `max_chars`
+/// characters, so the text can neither move the cursor, clear the screen, set
+/// the clipboard nor push the real prompt out of sight. Text a person would
+/// read as itself is left alone.
+pub fn escape_for_terminal(text: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (shown, c) in text.chars().enumerate() {
+        if shown >= max_chars {
+            out.push('\u{2026}');
+            break;
+        }
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if is_safe_to_show(c) => out.push(c),
+            c => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
+        }
+    }
+    out
+}
+
+/// Whether `c` is something a terminal draws as itself: printable ASCII, a
+/// space, or a letter or digit outside ASCII. Everything else, including
+/// bidi overrides and zero-width joiners, is escaped.
+fn is_safe_to_show(c: char) -> bool {
+    c == ' ' || c.is_ascii_graphic() || (!c.is_ascii() && c.is_alphanumeric())
+}
+
+/// Read one `\n`-terminated line, refusing anything over `max` bytes.
+///
+/// `read_line` on a `BufReader` will grow the buffer until the peer stops
+/// sending, so a peer that never sends a newline can exhaust memory. This
+/// returns [`ProtocolError::LineTooLong`] instead, and the caller drops the
+/// connection: the stream cannot be resynchronised after an oversized line.
+pub async fn read_line_capped<R>(reader: &mut R, max: usize) -> Result<String>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+{
+    use tokio::io::AsyncBufReadExt;
+
+    let mut bytes: Vec<u8> = Vec::new();
+    loop {
+        let (chunk, done) = {
+            let available = reader.fill_buf().await?;
+            if available.is_empty() {
+                break;
+            }
+            match available.iter().position(|&b| b == b'\n') {
+                Some(i) => (available[..=i].to_vec(), true),
+                None => (available.to_vec(), false),
+            }
+        };
+        reader.consume(chunk.len());
+        bytes.extend_from_slice(&chunk);
+        if bytes.len() > max {
+            return Err(ProtocolError::LineTooLong { max });
+        }
+        if done {
+            break;
+        }
+    }
+    if bytes.len() > max {
+        return Err(ProtocolError::LineTooLong { max });
+    }
+    String::from_utf8(bytes).map_err(|_| ProtocolError::InvalidFormat)
 }
 
 pub fn compute_blake3(data: &[u8]) -> String {
@@ -220,6 +301,59 @@ mod tests {
         let mut bad = wire.clone();
         bad[0] = b'X';
         assert!(read_handshake(&mut bad.as_slice()).await.is_err());
+    }
+
+    #[test]
+    fn escape_for_terminal_neutralises_control_characters() {
+        let hostile = "rg\r\nbeam: approved\n\u{1b}[8m\u{1b}[2J\u{7}]52;c;x\u{7}\t\u{7f}\u{202e}";
+        let shown = escape_for_terminal(hostile, MAX_SHOWN_CHARS);
+        assert!(!shown.chars().any(char::is_control), "{shown:?}");
+        assert!(!shown.contains('\u{1b}'), "{shown:?}");
+        assert!(!shown.contains('\r') && !shown.contains('\n'), "{shown:?}");
+        assert!(shown.contains("\\r"), "{shown:?}");
+        assert!(shown.contains("\\n"), "{shown:?}");
+        assert!(shown.contains("\\u{1b}"), "{shown:?}");
+        assert!(shown.contains("\\u{202e}"), "{shown:?}");
+    }
+
+    #[test]
+    fn escape_for_terminal_keeps_readable_text_and_caps_length() {
+        assert_eq!(
+            escape_for_terminal("rg TODO src/", MAX_SHOWN_CHARS),
+            "rg TODO src/"
+        );
+        assert_eq!(
+            escape_for_terminal("caf\u{e9} \u{6f22}\u{5b57}", MAX_SHOWN_CHARS),
+            "caf\u{e9} \u{6f22}\u{5b57}"
+        );
+        assert_eq!(escape_for_terminal("", MAX_SHOWN_CHARS), "");
+        let long = "a".repeat(1000);
+        let shown = escape_for_terminal(&long, 10);
+        assert_eq!(shown.chars().count(), 11, "{shown}");
+        assert!(shown.ends_with('\u{2026}'), "{shown}");
+        // A backslash is escaped too, so `\\x1b` can never be read as an escape.
+        assert_eq!(escape_for_terminal("\\x1b", MAX_SHOWN_CHARS), "\\\\x1b");
+    }
+
+    #[tokio::test]
+    async fn read_line_capped_reads_lines_and_refuses_long_ones() {
+        let input = b"hello\nworld\n";
+        let mut reader = tokio::io::BufReader::new(&input[..]);
+        assert_eq!(read_line_capped(&mut reader, 64).await.unwrap(), "hello\n");
+        assert_eq!(read_line_capped(&mut reader, 64).await.unwrap(), "world\n");
+        assert_eq!(read_line_capped(&mut reader, 64).await.unwrap(), "");
+
+        let unterminated = vec![b'a'; 4096];
+        let mut reader = tokio::io::BufReader::new(&unterminated[..]);
+        assert!(matches!(
+            read_line_capped(&mut reader, 64).await,
+            Err(ProtocolError::LineTooLong { max: 64 })
+        ));
+
+        // Exactly at the limit is still fine, one byte over is not.
+        let exact = format!("{}\n", "b".repeat(63));
+        let mut reader = tokio::io::BufReader::new(exact.as_bytes());
+        assert_eq!(read_line_capped(&mut reader, 64).await.unwrap(), exact);
     }
 
     #[test]

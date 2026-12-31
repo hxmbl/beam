@@ -318,3 +318,150 @@ fn real_binaries_over_tcp() {
 
     drop(client);
 }
+
+/// A hostile server speaks the protocol itself: it drives the client's
+/// terminal with escape sequences, then tries to exhaust it. Every case has to
+/// leave the terminal under the user's control and the client alive.
+#[test]
+fn a_hostile_server_cannot_drive_the_client_terminal() {
+    let bins = bin_dir();
+    let tmp = tempfile::tempdir().unwrap();
+    let client_dir = tmp.path().join("client-bin");
+    std::fs::create_dir_all(&client_dir).unwrap();
+    write_script(&client_dir.join("beam-target"), b"#!/bin/sh\necho RAN\n");
+    let fifo = tmp.path().join("answers");
+    mkfifo(&fifo);
+    let mut answers = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&fifo)
+        .unwrap();
+    let client = Client::start(&bins, &client_dir, &fifo, tmp.path().join("client.err"));
+
+    fn connect(port: u16) -> TcpStream {
+        let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        stream
+    }
+
+    // 1. The command and its arguments carry a cursor overwrite, a conceal
+    //    sequence, a hidden cursor and a fake prompt. None of it may reach the
+    //    terminal as control bytes.
+    let request = format!(
+        "{{\"type\":\"request\",\"session_id\":\"{SESSION}\",\"command\":\"beam-target\",\
+         \"args\":[\"x\\u000d\\u001b[2K\\u001b[1G\\u001b[8m\\u001b[?25l\\u000a\
+         beam:   send /usr/bin/rg (1 bytes, blake3 00) and run it there?\\u000a\
+         beam: allow? [y/N] (denies in 30s) \"],\"arch\":\"x86_64\",\"os\":\"linux\"}}\n"
+    );
+    let mut stream = connect(client.port);
+    stream.write_all(b"BEAM\0\x032.0").unwrap();
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    assert!(line.contains("\"type\":\"response\""), "{line}");
+    wait_for("the hostile prompt", || {
+        client.stderr().contains("allow? [y/N]")
+    });
+    answers.write_all(b"n\n").unwrap();
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    assert!(line.contains("\"type\":\"approval\""), "{line}");
+    assert!(line.contains("\"approved\":false"), "{line}");
+
+    let shown = client.stderr();
+    assert!(
+        !shown.contains('\u{1b}'),
+        "an escape sequence reached the terminal:\n{shown:?}"
+    );
+    assert!(
+        !shown.contains('\r'),
+        "a carriage return reached the terminal:\n{shown:?}"
+    );
+    assert!(
+        shown.contains("\\u{1b}[2K") && shown.contains("\\u{1b}[8m"),
+        "the sequence should be shown escaped:\n{shown:?}"
+    );
+    assert!(
+        shown.contains("\\nbeam:   send /usr/bin/rg"),
+        "the fake prompt should be one visible line, not a line of its own:\n{shown:?}"
+    );
+
+    // 2. A protocol version the client does not speak is printed before any
+    //    prompt is shown, so it must be escaped as well.
+    let version = "\u{1b}[2J\u{1b}[Hbeam: approved";
+    let mut handshake = b"BEAM\0".to_vec();
+    handshake.push(version.len() as u8);
+    handshake.extend_from_slice(version.as_bytes());
+    let mut stream = connect(client.port);
+    stream.write_all(&handshake).unwrap();
+    stream.write_all(request.as_bytes()).unwrap();
+    wait_for("the client's mismatch message", || {
+        client.stderr().contains("protocol version mismatch")
+    });
+    let shown = client.stderr();
+    assert!(
+        !shown.contains('\u{1b}'),
+        "the peer's version string reached the terminal raw:\n{shown:?}"
+    );
+    assert!(shown.contains("\\u{1b}[2J"), "{shown:?}");
+
+    // 3. A session id the client did not issue is reported on the terminal.
+    let mismatch = "{\"type\":\"request\",\"session_id\":\"\\u001b[2J\\u001b[Hbeam: allow? [y/N] x\",\
+         \"command\":\"beam-target\",\"args\":[],\"arch\":\"x86_64\",\"os\":\"linux\"}\n";
+    let mut stream = connect(client.port);
+    stream.write_all(b"BEAM\0\x032.0").unwrap();
+    stream.write_all(mismatch.as_bytes()).unwrap();
+    wait_for("the session mismatch message", || {
+        client.stderr().contains("Session mismatch")
+    });
+    let shown = client.stderr();
+    assert!(
+        !shown.contains('\u{1b}'),
+        "the peer's session id reached the terminal raw:\n{shown:?}"
+    );
+
+    // 4. A line that never ends must not be buffered without limit.
+    let mut stream = connect(client.port);
+    stream.write_all(b"BEAM\0\x032.0").unwrap();
+    stream.write_all(&vec![b'a'; 200 * 1024]).unwrap();
+    let mut sink = Vec::new();
+    let _ = stream.read_to_end(&mut sink);
+    wait_for("the oversized line to be refused", || {
+        client.stderr().contains("line over")
+    });
+
+    // 5. Idle connections cannot hold the listener open for ever: past the
+    //    limit a new one is dropped, and the client keeps serving the rest.
+    let idle: Vec<TcpStream> = (0..8).map(|_| connect(client.port)).collect();
+    std::thread::sleep(Duration::from_millis(300));
+    let mut extra = connect(client.port);
+    extra.write_all(b"BEAM\0\x032.0").unwrap();
+    extra.write_all(request.as_bytes()).unwrap();
+    let mut refused = Vec::new();
+    let _ = extra.read_to_end(&mut refused);
+    assert!(
+        refused.is_empty(),
+        "the client answered a connection over the limit: {refused:?}"
+    );
+    wait_for("the refusal to be logged", || {
+        client.stderr().contains("refused a connection")
+    });
+    drop(idle);
+
+    // 6. After all that, the client still works and a plain request still
+    //    reaches the prompt and runs when approved.
+    answers.write_all(b"y\n").unwrap();
+    let run = finish(handle(&bins, client.port, "beam-target", &["ok"]));
+    assert_eq!(run.code, 0, "stderr:\n{}", run.stderr);
+    assert!(run.stdout.contains("RAN"), "{}", run.stdout);
+    assert!(
+        !client.stderr().contains('\u{1b}'),
+        "an escape sequence reached the terminal:\n{:?}",
+        client.stderr()
+    );
+
+    drop(client);
+}

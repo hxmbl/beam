@@ -13,7 +13,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicI32};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::time::Duration;
 
 /// Outcome of asking the user.
@@ -24,6 +24,8 @@ pub enum Decision {
     TimedOut,
     /// No usable terminal (not attached, or not in the foreground).
     NoTty(String),
+    /// Too many requests are already waiting for an answer.
+    Busy,
 }
 
 impl Decision {
@@ -38,7 +40,55 @@ impl Decision {
             Decision::Denied => Some("denied by user on the client".to_string()),
             Decision::TimedOut => Some("approval prompt timed out on the client".to_string()),
             Decision::NoTty(why) => Some(format!("no terminal for approval on the client ({why})")),
+            Decision::Busy => {
+                Some("too many approval requests are waiting on the client".to_string())
+            }
         }
+    }
+}
+
+/// How many prompts may be waiting at once. Each one stops ssh for up to the
+/// prompt timeout, so an endless supply of requests would otherwise freeze the
+/// session and bury the user in dialogs.
+pub const MAX_PENDING_PROMPTS: usize = 4;
+
+/// Counts the prompts waiting for the terminal.
+struct Gate {
+    waiting: AtomicUsize,
+    max: usize,
+}
+
+impl Gate {
+    const fn new(max: usize) -> Self {
+        Self {
+            waiting: AtomicUsize::new(0),
+            max,
+        }
+    }
+
+    /// Take a place in the queue, or `false` when it is full.
+    fn enter(&self) -> bool {
+        let waiting = self.waiting.fetch_add(1, Ordering::SeqCst);
+        if waiting >= self.max {
+            self.waiting.fetch_sub(1, Ordering::SeqCst);
+            return false;
+        }
+        true
+    }
+
+    fn leave(&self) {
+        self.waiting.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+static GATE: Gate = Gate::new(MAX_PENDING_PROMPTS);
+
+/// Gives the place back however `ask` ends, including a panic.
+struct Place;
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        GATE.leave();
     }
 }
 
@@ -86,6 +136,11 @@ pub fn parse_answer(line: &str) -> bool {
 /// Show `text` on the terminal and wait for y/N. Blocking: call it from
 /// `spawn_blocking`.
 pub fn ask(config: &PromptConfig, text: &str) -> Decision {
+    // Past the queue limit, deny without touching the terminal.
+    if !GATE.enter() {
+        return Decision::Busy;
+    }
+    let _place = Place;
     let _guard = PROMPT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     imp::ask(config, text)
 }
@@ -236,7 +291,8 @@ mod imp {
             Decision::Approved => "beam: approved\n",
             Decision::Denied => "beam: denied\n",
             Decision::TimedOut => "\nbeam: no answer, denied\n",
-            Decision::NoTty(_) => "\nbeam: denied\n",
+            // Never reached: a full queue is turned away before we get here.
+            Decision::NoTty(_) | Decision::Busy => "\nbeam: denied\n",
         };
         write_all(out_fd, note);
         drop(restore);
@@ -265,6 +321,31 @@ mod tests {
         assert!(!parse_answer("n"));
         assert!(!parse_answer("yep"));
         assert!(!parse_answer("\u{3}"));
+    }
+
+    #[test]
+    fn too_many_waiting_prompts_are_turned_away() {
+        let gate = Gate::new(2);
+        assert!(gate.enter());
+        assert!(gate.enter());
+        assert!(!gate.enter(), "a third prompt must not queue");
+        assert_eq!(
+            gate.waiting.load(Ordering::SeqCst),
+            2,
+            "a refusal must not leak a place"
+        );
+        gate.leave();
+        assert!(gate.enter(), "a place must free up again");
+        gate.leave();
+        gate.leave();
+        assert_eq!(gate.waiting.load(Ordering::SeqCst), 0);
+        assert!(!Decision::Busy.approved());
+        assert!(
+            Decision::Busy
+                .reason()
+                .unwrap()
+                .contains("too many approval requests")
+        );
     }
 
     #[test]
