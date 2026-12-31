@@ -1,6 +1,7 @@
 use beam_common::frame::{self, MAX_FRAME_SIZE};
 use beam_common::{
-    ClientMessage, PROTOCOL_VERSION, ProtocolError, Result, ServerMessage, write_handshake,
+    ClientMessage, MAX_LINE_BYTES, PROTOCOL_VERSION, ProtocolError, Result, ServerMessage,
+    read_line_capped, write_handshake,
 };
 use clap::{Parser, Subcommand};
 use std::io::{BufWriter, Write};
@@ -8,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 use tempfile::NamedTempFile;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream as AsyncTcpStream;
 use tokio::time::timeout;
 
@@ -129,12 +130,10 @@ impl ServerHandler {
         reader: &mut BufReader<R>,
         wait: Duration,
     ) -> Result<ServerMessage> {
-        let mut line = String::new();
-
-        let n = timeout(wait, reader.read_line(&mut line))
+        let line = timeout(wait, read_line_capped(reader, MAX_LINE_BYTES))
             .await
             .map_err(|_| ProtocolError::ConnectionClosed)??;
-        if n == 0 {
+        if line.is_empty() {
             return Err(ProtocolError::ConnectionClosed);
         }
 
@@ -420,10 +419,12 @@ fn main() -> Result<()> {
                 stream.flush().await?;
 
                 let mut reader = BufReader::new(stream);
-                let mut line = String::new();
-                let _ = timeout(Duration::from_secs(5), reader.read_line(&mut line))
-                    .await
-                    .map_err(|_| ProtocolError::ConnectionClosed)??;
+                let line = timeout(
+                    Duration::from_secs(5),
+                    read_line_capped(&mut reader, MAX_LINE_BYTES),
+                )
+                .await
+                .map_err(|_| ProtocolError::ConnectionClosed)??;
 
                 let response: ServerMessage = serde_json::from_str(line.trim())?;
                 match response {

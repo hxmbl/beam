@@ -387,7 +387,47 @@ fn ssh_end_to_end_with_real_sshd() {
     assert!(out.output.contains("big ok: -v"), "{}", out.output);
     assert_eq!(out.code, 0);
 
-    // 7. zsh on both sides.
+    // 7. A hostile server drives the protocol itself over the real tunnel. The
+    //    fake prompt it draws must reach the terminal escaped, never as control
+    //    bytes, and the file it offers is the one it named.
+    let hostile = sshd.path().join("hostile-server.sh");
+    std::fs::write(
+        &hostile,
+        r#"#!/bin/bash
+exec 3<>/dev/tcp/127.0.0.1/"$BEAM_LISTENER_PORT" || { echo "no listener"; exit 1; }
+printf 'BEAM\000\0032.0' >&3
+printf '%s\n' '{"type":"request","session_id":"'"$BEAM_SESSION_ID"'","command":"beam-hello","args":["x\u001b[8m\u001b[?25l\u000d\u000abeam:   send /usr/bin/rg (1 bytes, blake3 00) and run it there?\u000abeam: allow? [y/N] (denies in 30s) "],"arch":"x86_64","os":"linux"}' >&3
+IFS= read -r -t 20 first <&3 && printf 'reply: %s\n' "$first"
+IFS= read -r -t 20 second <&3 && printf 'reply: %s\n' "$second"
+"#,
+    )
+    .unwrap();
+    let remote = format!("bash {}", hostile.display());
+    let out = run(
+        &sshd,
+        case(client_bin(&sshd, "hostile"), &remote, Some("n")),
+    );
+    println!("--- hostile server ---\n{}", out.output);
+    assert!(out.prompted, "no prompt:\n{}", out.output);
+    assert!(
+        !out.output.contains('\u{1b}'),
+        "an escape sequence reached the terminal:\n{}",
+        out.output
+    );
+    assert!(
+        out.output.contains("\\u{1b}[8m"),
+        "the sequence should be shown escaped:\n{}",
+        out.output
+    );
+    assert!(
+        out.output.contains("\"approved\":false"),
+        "the request should have been denied:\n{}",
+        out.output
+    );
+    assert!(!out.output.contains("hello from client"));
+    assert_eq!(out.code, 0, "{}", out.output);
+
+    // 8. zsh on both sides.
     if Command::new("zsh").arg("-c").arg("true").status().is_ok() {
         let mut c = case(client_bin(&sshd, "zsh"), piped, Some("y"));
         c.shell = "zsh";
