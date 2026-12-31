@@ -95,7 +95,10 @@ eval "$(beam-server-handler shell-init --shell bash)"
 ## Security
 
 - **You approve every send**, on the client's own terminal. Default is no, and silence is no.
+- **The prompt is text, not a program.** Everything the server supplies (the command, its arguments, the path, a protocol version, a session id) is escaped before it reaches your terminal, so a hostile server cannot move the cursor, clear the screen, write to your clipboard or hide the path of the file it is really offering. Long input is cut short so it cannot bury the prompt.
+- **The server names a command, not a path.** Requests containing a path separator or `..` are refused, so a server can only ask for a program it could have typed, and the path shown is the resolved one.
 - **The server can't approve itself.** The prompt is read locally while ssh is paused; keys typed before the prompt are thrown away.
+- **A hostile server cannot run you out of resources.** Connections and waiting prompts are capped, and a line that never ends is refused instead of buffered.
 - **Integrity is checked.** The hash shown in the prompt is the one the server verifies. A binary swapped after approval is refused.
 - **Loopback only.** The listener binds to `127.0.0.1`, and the reverse forward binds to loopback on the server (keep `GatewayPorts no`).
 - **Session-scoped.** Requests must carry the session ID of the ssh run that started the listener.
@@ -109,6 +112,8 @@ eval "$(beam-server-handler shell-init --shell bash)"
 | `BEAM_PROMPT_TTY` | client | `/dev/tty` | Terminal to prompt on |
 | `BEAM_SSH` | client | `ssh` | The ssh program the wrapper runs |
 | `BEAM_DISABLE` | client | unset | Set it to skip Beam for one ssh |
+| `BEAM_ALLOWED_PATHS` | client | unset | Extra directories to search for a program, colon separated (on top of the defaults) |
+| `BEAM_STRICT_PATHS` | client | unset | Set it to offer only programs from the allowed directories, never the rest of `PATH` |
 
 `ssh -O …`, `-V`, `-G` and `-Q` always go straight to ssh.
 
